@@ -4,7 +4,7 @@ hdhr.record - find a show in SiliconDust's guide and add a recording rule (every
               then tell the DVR engine. WRITES the DVR schedule (cloud).
 hdhr.tune   - put a TV / player on a channel through its Home Assistant remote entity (Android TV Remote): opens the
               HDHomeRun app if nothing is playing, types the channel number, checks it took, and falls back to
-              Channel Up/Down steps for nearby channels.
+              Channel Up/Down steps for nearby channels. Fire TV sticks go through HA's Android Debug Bridge remote.
 Both answer with a sentence in "message" that a voice assistant can say.
 """
 from __future__ import annotations
@@ -18,7 +18,7 @@ import voluptuous as vol
 
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import config_validation as cv, entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from . import hdhr_api
@@ -38,9 +38,37 @@ SETTLE_POLL = 0.5         # how often the DVR is asked which channel a TV is on 
 LAND_WAIT = 5.0           # wait for the number to land (the change itself takes ~2 s)
 STEP_WAIT = 5.0           # wait after the last Channel Up/Down press
 
+# Fire TV sticks (HA's Android Debug Bridge remote; aim: a channel change within a few seconds). Its send_command runs
+# raw shell commands, and each `input` takes ~1 s to start on the stick, so the keys start staggered and their start-ups
+# overlap. Channel Up / Down is never repeated quickly: rapid repeats can leave the app hunting between channels.
+ADB_PLATFORM = "androidtv"
+ADB_FOCUS = 1.6           # first digit -> next key. The box takes up to ~1.5 s to take focus after a minute idle (0.7 s missed
+                          # even warm); Enter before that leaves it stuck, a digit before that replaces the typed text
+ADB_SETTLE = 1.6          # last digit -> Enter: the list must scroll there first. 1.0 s was too short in testing; 1.6 s landed 8 of 9
+ADB_APP_START = 16.0      # a cold start: "probing" at 10 s, the Guide by 16 s
+ADB_ENTER = "input keyevent 66"
+ADB_PAGE_UP, ADB_PAGE_DOWN = 92, 93     # the app's own Channel Up / Down (main.js: keyCode 33/34); KEYCODE_CHANNEL_UP does nothing
+ADB_OPEN_APP = f"monkey -p {DEFAULT_TV_APP} -c android.intent.category.LAUNCHER 1"    # tv_app is the Shield's own copy
+ADB_STOP_APP = f"am force-stop {DEFAULT_TV_APP}"
+# Enter too early leaves the Search Channels box open and unfocused. Looks at the screen first: Back, Back, Left refocuses
+# the box, but Back on plain live TV leaves the player for the Guide, so it only runs with the box really there.
+# Then Enter tunes what was typed. Pixels: the box's underline (blue = focused, grey = not) and the dark box around it.
+ADB_UNSTICK = (
+    "F=/data/local/tmp/hdhr.raw; "
+    "px(){ od -An -tu1 -j $(( 16 + ($2*H/1080*W + $1*W/1920)*4 )) -N3 $F; }; "
+    "chk(){ screencap $F; set -- $(od -An -tu4 -N8 $F); W=$1; H=$2; "
+    "set -- $(px 960 645); R=$1; B=$3; set -- $(px 960 625); A=$1; set -- $(px 960 665); C=$1; "
+    "set -- $(px 520 400); E=$1; set -- $(px 1400 690); G=$1; S=0; "
+    "if [ $A -lt 45 ] && [ $C -lt 45 ] && [ $E -lt 45 ] && [ $G -lt 45 ]; then "
+    "if [ $B -gt $((R+60)) ]; then S=1; elif [ $R -gt 55 ]; then S=2; fi; fi; }; "
+    "chk; if [ $S = 2 ]; then input keyevent 4; sleep 0.8; input keyevent 4; sleep 0.8; input keyevent 21; sleep 1.2; chk; fi; "
+    "rm -f $F; if [ $S = 1 ]; then input keyevent 66; fi")
+UNSTICK_WAIT = 6.0        # the screen check, then Enter
+
 # Newest wins, per TV (a second change arriving mid-way must not interleave its keys with the first one's). A newer change stops the older one before its next key, then runs alone.
 _TUNE_LOCKS: dict[str, asyncio.Lock] = {}
 _TUNE_GEN: dict[str, int] = {}
+_ADB_STEPPED: dict[str, bool] = {}      # this Fire TV's last change was a Channel Up / Down press
 
 
 class _Superseded(Exception):
@@ -121,6 +149,26 @@ async def _record(hass: HomeAssistant, call: ServiceCall) -> ServiceResponse:
     return {"ok": True, "message": msg, "title": title, "mode": res["mode"], "series_id": res["series_id"]}
 
 
+def _is_adb(hass: HomeAssistant, remote: str) -> bool:
+    ent = er.async_get(hass).async_get(remote)
+    return bool(ent and ent.platform == ADB_PLATFORM)
+
+
+def adb_quick(number: str) -> str:
+    """A one-digit main channel: digit, then Enter (3.1-3.4 s after a minute idle, 4 of 4). Picks the first match, so it only
+    suits the first subchannel, and not right after a step, when the list stays put (adb_type below)."""
+    return f"(input keyevent {7 + int(number)} &); sleep {ADB_FOCUS}; {ADB_ENTER}"
+
+
+def adb_type(channel: str) -> str:
+    """The shell command that types a whole channel number into the app's Search Channels box and presses Enter. The first
+    digit only opens the box; the channel list follows the keys that arrive after that (right after a Page Up/Down step,
+    a lone digit left the list where it was and Enter re-picked the same channel), so there are always more keys to send."""
+    keys = [str(56 if c == "." else 7 + int(c)) for c in channel]        # KEYCODE_PERIOD; KEYCODE_0 is 7
+    rest = " ".join(keys[1:] or ["67", keys[0]])                         # a bare "7": Delete and retype it
+    return f"(input keyevent {keys[0]} &); sleep {ADB_FOCUS}; (input keyevent {rest} &); sleep {ADB_SETTLE}; {ADB_ENTER}"
+
+
 async def _tune(hass: HomeAssistant, call: ServiceCall) -> ServiceResponse:
     co = _coordinator(hass)
     players = co.players()
@@ -129,7 +177,18 @@ async def _tune(hass: HomeAssistant, call: ServiceCall) -> ServiceResponse:
     if not name:
         return {"ok": False, "message": f"I don't know a TV called {call.data['player']}. I know: {', '.join(names)}."}
     lineup = (co.data or {}).get("lineup", {})
-    target = hdhr_api.resolve_channel(call.data["channel"], lineup)
+    pid = next(pid for pid, p in players.items() if p["name"] == name)
+    step = {"up": 1, "down": -1}.get(call.data["channel"].strip().lower())
+    if step:
+        # the next channel in the lineup from what the TV shows right now (a dashboard button, or "channel up")
+        await co.async_quick_sessions()
+        order = sorted(lineup, key=hdhr_api.channel_key)
+        here = co.player_state(pid)["channel"].split(" ")[0]
+        if here not in order:
+            return {"ok": False, "message": f"{name} isn't on a channel right now."}
+        target = order[(order.index(here) + step) % len(order)]
+    else:
+        target = hdhr_api.resolve_channel(call.data["channel"], lineup)
     if not target:
         # Not a channel or station: a show airing right now? (tune by program name)
         hits = [h for h in hdhr_api.programs_now(co.guide, call.data["channel"], time.time()) if h[0] in lineup]
@@ -150,7 +209,6 @@ async def _tune(hass: HomeAssistant, call: ServiceCall) -> ServiceResponse:
     remote = parse_remotes(co.config_entry.options.get(CONF_PLAYER_REMOTES, "")).get(name)
     if not remote:
         return {"ok": False, "message": f"{name} has no remote set up. Add it in HDHR Local's Configure screen."}
-    pid = next(pid for pid, p in players.items() if p["name"] == name)
     label = f"{target} {lineup.get(target, '')}".strip()
     on_now = co.program_on(target)
     if on_now:
@@ -193,9 +251,61 @@ async def _tune(hass: HomeAssistant, call: ServiceCall) -> ServiceResponse:
         def log(step: str) -> None:
             _LOGGER.info("tune %s -> %s: %s at %.1f s (showing %s)", name, target, step, time.monotonic() - t0, cur())
 
+        def playing() -> bool:
+            return co.player_state(pid)["playing"]
+
+        async def fire_tv() -> ServiceResponse:
+            def done(method: str) -> ServiceResponse:
+                hass.async_create_task(co.async_request_refresh())
+                return {"ok": True, "message": f"{name} is now on {label}.", "method": method,
+                        "seconds": round(time.monotonic() - t0, 1)}
+
+            if not playing():
+                check()
+                await hass.services.async_call("remote", "turn_on", {"entity_id": remote}, blocking=True)
+                await key({"command": ADB_OPEN_APP})
+                await asyncio.sleep(ADB_APP_START)
+                await co.async_quick_sessions()
+                if not playing():               # a fresh start opens on the Guide, last channel highlighted
+                    await key({"command": ADB_ENTER})
+                    await settle(playing, LAND_WAIT)
+                log("app opened")
+                if on_target():
+                    return done("app")
+            order = sorted(lineup, key=hdhr_api.channel_key)
+
+            def distance() -> int | None:
+                here = cur()
+                return order.index(target) - order.index(here) if here in order and target in order else None
+
+            if distance() in (1, -1):           # the next channel over: one press, the app's own Channel Up / Down
+                await key({"command": f"input keyevent {ADB_PAGE_UP if distance() > 0 else ADB_PAGE_DOWN}"})
+                if await settle(on_target, STEP_WAIT):
+                    _ADB_STEPPED[pid] = True
+                    return done("step")
+            quick = len(major) == 1 and target == next(n for n in order if n.split(".")[0] == major) and not _ADB_STEPPED.get(pid)
+            for command in ([adb_quick(major)] if quick else []) + [adb_type(target)] * (1 if quick else 2):
+                if not playing():
+                    break
+                await key({"command": command})
+                if await settle(on_target, LAND_WAIT):
+                    _ADB_STEPPED[pid] = False
+                    return done("number")
+                await key({"command": ADB_UNSTICK})
+                if await settle(on_target, UNSTICK_WAIT):
+                    _ADB_STEPPED[pid] = False
+                    return done("number")
+            hass.async_create_task(co.async_request_refresh())
+            if not playing():                   # never leave it hunting: the next change reopens the app
+                await key({"command": ADB_STOP_APP})
+                return {"ok": False, "message": f"{name} lost the picture on the way to {label}, so I closed the app. Try again."}
+            return {"ok": False, "message": f"I couldn't get {name} to {label}; it's showing {co.player_state(pid)['channel']}."}
+
         if on_target():
             return {"ok": True, "message": f"{name} is already on {label}."}
-        if not co.player_state(pid)["playing"]:
+        if _is_adb(hass, remote):
+            return await fire_tv()
+        if not playing():
             app = co.config_entry.options.get(CONF_TV_APP) or DEFAULT_TV_APP
             check()
             await hass.services.async_call("remote", "turn_on", {"entity_id": remote, "activity": app}, blocking=True)
